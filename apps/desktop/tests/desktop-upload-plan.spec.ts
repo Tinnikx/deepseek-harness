@@ -42,7 +42,7 @@ async function fixture(
   target: DesktopPackageTargetName,
   version = '1.2.3',
   environment: 'test' | 'production' = 'test',
-  channel: 'nightly' | 'stable' = 'nightly',
+  channel: 'nightly' | 'stable' | 'develop' = 'nightly',
 ): Promise<Fixture> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-desktop-upload-'))
   temporaryDirectories.push(root)
@@ -134,7 +134,7 @@ describe('desktop upload plan', () => {
     const published = []
     for (const environment of ['production', 'test'] as const) {
       for (const target of ['mac-arm64', 'mac-x64', 'win-x64'] as const) {
-        const paths = await fixture(target, '1.2.3', environment)
+        const paths = await fixture(target, '1.2.3', environment, 'stable')
         const plan = await createDesktopUploadPlan(target, { ...paths, latest: true })
         const loopback = await startCosLoopback()
         try {
@@ -164,7 +164,7 @@ describe('desktop upload plan', () => {
   })
 
   it('allows an explicitly selected production prerelease at the fixed installer URL', async () => {
-    const paths = await fixture('win-x64', '1.2.3-alpha.4', 'production')
+    const paths = await fixture('win-x64', '1.2.3-alpha.4', 'production', 'stable')
     const plan = await createDesktopUploadPlan('win-x64', { ...paths, latest: true })
     expect(plan.version).toBe('1.2.3-alpha.4')
     expect(plan.artifacts).toHaveLength(1)
@@ -176,13 +176,13 @@ describe('desktop upload plan', () => {
   })
 
   it('rejects a latest upload for Linux because it publishes no fixed installer object', async () => {
-    const paths = await fixture('linux-x64', '1.2.3', 'production')
+    const paths = await fixture('linux-x64', '1.2.3', 'production', 'stable')
     await expect(createDesktopUploadPlan('linux-x64', { ...paths, latest: true }))
       .rejects.toThrow('desktop upload: linux-x64 publishes no fixed installer object; remove --latest')
   })
 
   it.each(['completion', 'deployment', 'checksum'] as const)('rejects invalid %s before planning a latest upload', async (failure) => {
-    const paths = await fixture('win-x64', '1.2.3', 'production')
+    const paths = await fixture('win-x64', '1.2.3', 'production', 'stable')
     if (failure === 'completion') await rm(join(paths.artifactsRoot, 'win-x64-release.json'))
     if (failure === 'deployment') Object.assign(paths.environment, {
       DSH_DESKTOP_AUTO_UPDATE_ENV: 'test', DOWNLOAD_TEST_ORIGIN: TEST_ORIGIN,
@@ -395,4 +395,42 @@ describe('desktop upload plan', () => {
     })}\n`)
     await expect(createDesktopUploadPlan('mac-arm64', paths)).rejects.toThrow(/mac-arm64\.zip/u)
   })
+
+  it('decouples target publication channels from the packaged channel marker', async () => {
+    const stablePaths = await fixture('mac-arm64', '1.2.3-rc.1', 'production', 'stable')
+    const toNightly = await createDesktopUploadPlan('mac-arm64', {
+      ...stablePaths,
+      packagedChannel: 'stable',
+      stagingPercentage: 25,
+      environment: { ...stablePaths.environment, DSH_DESKTOP_UPDATE_CHANNEL: 'nightly' },
+    })
+    expect(toNightly.artifacts.map(artifact => artifact.key)).toEqual([
+      'dsh-desk/bin/mac-arm64/deepseek-harness-1.2.3-rc.1-mac-arm64.dmg',
+      'dsh-desk/bin/mac-arm64/deepseek-harness-1.2.3-rc.1-mac-arm64.zip',
+      'dsh-desk/bin/mac-arm64/deepseek-harness-1.2.3-rc.1-mac-arm64.zip.blockmap',
+      'dsh-desk/feeds/mac-arm64/nightly-mac.yml',
+    ])
+    expect(load(toNightly.artifacts[3]!.contents!)).toMatchObject({
+      version: '1.2.3-rc.1',
+      stagingPercentage: 25,
+      files: [{ url: 'https://download.deepseek.com/dsh-desk/bin/mac-arm64/deepseek-harness-1.2.3-rc.1-mac-arm64.zip' }],
+    })
+    await expect(createDesktopUploadPlan('mac-arm64', {
+      ...stablePaths,
+      packagedChannel: 'nightly',
+      environment: { ...stablePaths.environment, DSH_DESKTOP_UPDATE_CHANNEL: 'nightly' },
+    })).rejects.toThrow(/completion record/u)
+  })
+})
+
+
+it.each(['nightly', 'develop'] as const)('rejects %s builds at fixed installer URLs even when targeting stable', async (channel) => {
+  for (const target of ['mac-arm64', 'win-x64'] as const) {
+    const paths = await fixture(target, '1.2.3', 'production', channel)
+    await expect(createDesktopUploadPlan(target, { ...paths, latest: true }))
+      .rejects.toThrow('fixed installer must be built for stable')
+    await expect(createDesktopUploadPlan(target, { ...paths, latest: true, packagedChannel: channel,
+      environment: { ...paths.environment, DSH_DESKTOP_UPDATE_CHANNEL: 'stable' },
+    })).rejects.toThrow('fixed installer must be built for stable')
+  }
 })

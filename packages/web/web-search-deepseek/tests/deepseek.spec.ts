@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
@@ -14,7 +15,8 @@ import type { DeepSeekAccount } from '@deepseek-ai/dsh-deepseek-account'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import * as AccountRoute from '@deepseek-ai/dsh-llm-deepseek-account'
 import DeepSeekAuth from '@deepseek-ai/dsh-deepseek-auth'
-import SessionStore, { type SessionId } from '@deepseek-ai/dsh-session'
+import { type SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import WebRuntime, { WebError, type WebSearchResult } from '@deepseek-ai/dsh-web'
 import {
   DeepSeekSearchProvider,
@@ -28,6 +30,7 @@ import { accountStub } from '../../../account/deepseek-account/tests/account-stu
 /** Construct the provider over a fixed options value; production passes a live thunk. */
 import type { DeepSeekSearchProviderOptions } from '@deepseek-ai/dsh-web-search-deepseek'
 import { brandString } from '@deepseek-ai/dsh-brand'
+import { createLiveSession } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 const searchProvider = (options: DeepSeekSearchProviderOptions): DeepSeekSearchProvider =>
   new DeepSeekSearchProvider(() => options)
@@ -143,6 +146,33 @@ describe('mapAnthropicResponse', () => {
       ],
       truncated: false,
     })
+  })
+
+  it('takes the snippet an item carries, and the citation excerpt only for an item without one', () => {
+    const result = mapAnthropicResponse({
+      content: [
+        { type: 'text', citations: [
+          { url: 'https://own.test', cited_text: 'answer text citing own' },
+          { url: 'https://empty.test', cited_text: 'excerpt for empty' },
+          { url: 'https://null.test', cited_text: 'excerpt for null' },
+        ] },
+        {
+          type: 'web_search_tool_result',
+          content: [
+            { type: 'web_search_result', url: 'https://own.test', snippet: 'page excerpt' },
+            { type: 'web_search_result', url: 'https://uncited.test', snippet: 'uncited page excerpt' },
+            { type: 'web_search_result', url: 'https://empty.test', snippet: '' },
+            { type: 'web_search_result', url: 'https://null.test', snippet: null },
+          ],
+        },
+      ],
+    })
+    expect(result.sources).toEqual([
+      { url: 'https://own.test', snippet: 'page excerpt' },
+      { url: 'https://uncited.test', snippet: 'uncited page excerpt' },
+      { url: 'https://empty.test', snippet: 'excerpt for empty' },
+      { url: 'https://null.test', snippet: 'excerpt for null' },
+    ])
   })
 
   it('dedupes repeated urls across result blocks (first wins)', () => {
@@ -610,7 +640,7 @@ describe('DeepSeekSearchProvider error handling', () => {
         message: 'DeepSeek API error (HTTP 429): rate limited\n\n'
           + 'The web request used endpoint "https://api.deepseek.test/anthropic/v1/messages". '
           + 'Search endpoint configuration is separate from chat. If that endpoint is not intended, '
-          + 'guide the user to Plugins > Built-in plugin settings > Web search and fetch, select DeepSeek (legacy) under Search, '
+          + 'guide the user to Plugins > Built-in plugin settings > Web search and fetch, select DeepSeek server-side search under Search, '
           + 'and change and save its Base URL. If that settings page is unavailable, the user can set '
           + 'web-search-deepseek.baseURL to a trusted DeepSeek endpoint. Only the user should choose or change the endpoint.',
       }))
@@ -854,6 +884,7 @@ describe('web-search-deepseek account route selection', () => {
     const ctx = new Context()
     try {
       await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(AgentRegistry)
       await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
@@ -862,7 +893,7 @@ describe('web-search-deepseek account route selection', () => {
       await ctx.plugin(AccountRoute, { baseURL: routeBaseURL })
       ctx.provide('deepseekAccount', accountStub({ token: (url) => { asked.push(url); return 'account-token' } }))
       await ctx.plugin(deepseekPlugin, { apiKey: 'ds-key' })
-      const session = ctx.sessions.create(brandString<SessionId>(`web-search-account-${provider ?? 'none'}`))
+      const session = await createLiveSession(ctx, { id: brandString<SessionId>(`web-search-account-${provider ?? 'none'}`) })
       session.append('turn/start', { turn: 1 })
       session.append('request/context', { provider: provider ?? 'deepseek-account', model: 'deepseek-v4-flash' })
       const agent = { session } as Agent
@@ -900,6 +931,7 @@ describe('web-search-deepseek account route selection', () => {
     const ctx = new Context()
     try {
       await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(AgentRegistry)
       await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
@@ -908,7 +940,7 @@ describe('web-search-deepseek account route selection', () => {
       await ctx.plugin(AccountRoute, { baseURL: ACCOUNT_ROUTE_BASE })
       ctx.provide('deepseekAccount', accountStub({ token: () => current, reject: rejectToken }))
       await ctx.plugin(deepseekPlugin, { apiKey: 'ds-key' })
-      const session = ctx.sessions.create(brandString<SessionId>('web-search-account-late-401'))
+      const session = await createLiveSession(ctx, { id: brandString<SessionId>('web-search-account-late-401') })
       session.append('turn/start', { turn: 1 })
       session.append('request/context', { provider: 'deepseek-account', model: 'deepseek-v4-flash' })
       const error = await rejectedWebError(ctx.agents.withInitiator({ session } as Agent, () => ctx.web.search({ query: 'q' })))
@@ -928,6 +960,7 @@ describe('web-search-deepseek account route selection', () => {
     const ctx = new Context()
     try {
       await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(AgentRegistry)
       await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
@@ -937,7 +970,7 @@ describe('web-search-deepseek account route selection', () => {
       ctx.provide('credentials', { resolve: readKey } as never)
       ctx.provide('deepseekAccount', accountStub({ token: () => { controller.abort(new Error('caller stopped')); return undefined } }))
       await ctx.plugin(deepseekPlugin)
-      const session = ctx.sessions.create(brandString<SessionId>('web-search-account-cancelled'))
+      const session = await createLiveSession(ctx, { id: brandString<SessionId>('web-search-account-cancelled') })
       session.append('turn/start', { turn: 1 })
       session.append('request/context', { provider: 'deepseek-account', model: 'deepseek-v4-flash' })
       const search = ctx.agents.withInitiator({ session } as Agent, () => ctx.web.search({ query: 'q' }, controller.signal))
@@ -1126,9 +1159,10 @@ describe('web-search-deepseek search readiness', () => {
     expect(await ctx.web.searchReady('deepseek-account')).toBe(false)
     expect(await ctx.web.searchReady(undefined)).toBe(true)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(AgentRegistry)
-    const session = ctx.sessions.create(brandString<SessionId>('web-search-unresolved-route'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('web-search-unresolved-route') })
     session.append('turn/start', { turn: 1 })
     session.append('request/context', { provider: 'deepseek-account', model: 'deepseek-v4-flash' })
     const failure = await rejectedWebError(ctx.agents.withInitiator({ session } as Agent, () => ctx.web.search({ query: 'q' })))
@@ -1148,9 +1182,10 @@ describe('web-search-deepseek search readiness', () => {
     expect(await ctx.web.searchReady('deepseek-account')).toBe(false)
     // A search on that route reads the same grant before any key and fails instead of trying the key.
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(AgentRegistry)
-    const session = ctx.sessions.create(brandString<SessionId>('web-search-unreadable-grant'))
+    const session = await createLiveSession(ctx, { id: brandString<SessionId>('web-search-unreadable-grant') })
     session.append('turn/start', { turn: 1 })
     session.append('request/context', { provider: 'deepseek-account', model: 'deepseek-v4-flash' })
     const failure = await rejectedWebError(ctx.agents.withInitiator({ session } as Agent, () => ctx.web.search({ query: 'q' })))
@@ -1175,12 +1210,13 @@ describe('web-search-deepseek on any model route', () => {
     const ctx = new Context()
     try {
       await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
       await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(AgentRegistry)
       await ctx.plugin(WebRuntime, { searchProvider: DEEPSEEK_PROVIDER_ID })
       await ctx.plugin(DeepSeekAuth)
       await ctx.plugin(deepseekPlugin, config)
-      const session = ctx.sessions.create(brandString<SessionId>(`web-search-route-${route}`))
+      const session = await createLiveSession(ctx, { id: brandString<SessionId>(`web-search-route-${route}`) })
       session.append('turn/start', { turn: 1 })
       session.append('request/context', { provider: route, model: 'gpt-5' })
       const search = ctx.agents.withInitiator({ session } as Agent, () => ctx.web.search({ query: 'q' }))

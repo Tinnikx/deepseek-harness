@@ -100,18 +100,18 @@ it('retains native prebuilds for the selected macOS architecture', () => {
 
 it('retains the Linux native prebuild and the Office engine a Linux release selects', () => {
   const linux = { platform: 'linux' as const, arch: 'x64' }
-  // The published libreoffice-kit declares native engines only for macOS and Windows, so a Linux
-  // Desktop release ships the WASM engine; a future linux-x64 engine would change what it installs.
-  const engines = Object.fromEntries(['darwin-arm64', 'darwin-x64', 'win32-arm64', 'win32-x64', 'wasm']
+  // A Linux Desktop release installs the kit's glibc engine for its CPU; a manifest without one cannot package.
+  const engines = Object.fromEntries(['darwin-arm64', 'darwin-x64', 'win32-arm64', 'win32-x64', 'linux-x64-glibc', 'wasm']
     .map(engine => [`@deepseek-ai/libreoffice-kit-${engine}`, '0.1.1']))
   const officeEngine = selectOfficeEngine({ optionalDependencies: engines }, linux)
-  expect(officeEngine).toBe('wasm')
+  expect(officeEngine).toBe('linux-x64-glibc')
+  expect(() => selectOfficeEngine({ optionalDependencies: engines }, { platform: 'linux', arch: 'arm64' })).toThrow(/linux-arm64-glibc/u)
   expect(desktopRuntimeFileExclusion('node-pty/prebuilds/linux-x64/pty.node', linux, officeEngine)).toBeUndefined()
   for (const other of ['win32-x64', 'darwin-arm64', 'linux-arm64']) {
     expect(desktopRuntimeFileExclusion(`node-pty/prebuilds/${other}/pty.node`, linux, officeEngine)).toBeDefined()
   }
-  expect(desktopRuntimeFileExclusion('@deepseek-ai/libreoffice-kit-wasm/assets/soffice.data', linux, officeEngine)).toBeUndefined()
-  expect(desktopRuntimeFileExclusion('@deepseek-ai/libreoffice-kit-linux-x64/prebuilds.json', linux, officeEngine)).toBeDefined()
+  expect(desktopRuntimeFileExclusion('@deepseek-ai/libreoffice-kit-wasm/assets/soffice.data', linux, officeEngine)).toBeDefined()
+  expect(desktopRuntimeFileExclusion('@deepseek-ai/libreoffice-kit-linux-x64-glibc/prebuilds.json', linux, officeEngine)).toBeUndefined()
 })
 
 it.each([
